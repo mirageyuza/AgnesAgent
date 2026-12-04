@@ -45,15 +45,17 @@ try:
 except Exception:
     DDGS = None
 
-from PySide6.QtCore import Qt, QThread, Signal, QSize, QUrl, QTimer
-from PySide6.QtGui import QFont, QIcon, QPixmap, QTextCursor, QColor, QDesktopServices, QTextOption
+from PySide6.QtCore import Qt, QThread, Signal, QSize, QUrl, QTimer, QPointF, QRectF, QLineF
+from PySide6.QtGui import (QFont, QIcon, QPixmap, QTextCursor, QColor, QDesktopServices,
+                           QTextOption, QPainter, QPen, QBrush, QImage)
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QTextBrowser,
     QTextEdit, QLineEdit, QPushButton, QLabel, QSplitter, QListWidget, QListWidgetItem,
-    QDialog, QFormLayout, QComboBox, QSpinBox, QCheckBox, QFileDialog,
+    QDialog, QFormLayout, QComboBox, QSpinBox, QCheckBox, QFileDialog, QGroupBox,
     QMessageBox, QScrollArea, QFrame, QGridLayout, QSizePolicy, QTableWidget,
-    QTableWidgetItem, QHeaderView, QMenu, QGraphicsDropShadowEffect
+    QTableWidgetItem, QHeaderView, QMenu, QGraphicsDropShadowEffect,
+    QGraphicsScene, QGraphicsView, QGraphicsItem, QGraphicsTextItem, QGraphicsPixmapItem
 )
 
 # ============ Fluent 开源 UI（QFluentWidgets，Win11 Fluent 风格）============
@@ -168,6 +170,7 @@ IMAGE_DIR = os.path.join(APP_DIR, "images")
 SEARCH_CACHE_DIR = os.path.join(APP_DIR, "images", "search_cache")
 TTS_CACHE_DIR = os.path.join(APP_DIR, "tts_cache")
 VIDEO_DIR = os.path.join(APP_DIR, "videos")
+CANVAS_DIR = os.path.join(APP_DIR, "canvas")
 
 DEFAULT_CONFIG = {
     "providers": {
@@ -218,9 +221,22 @@ DEFAULT_CONFIG = {
     },
     "mode": "cloud",
     "tts_enabled": True,
+    "think_enabled": False,
     "max_history": 20,
     "temperature": 0.3,
     "huggingface_token": "",
+    # 视频接口（OpenAI 兼容：提交任务 → 轮询 → 下载）。base_url 留空则走内置 AgnesAI 链路
+    "video": {
+        "base_url": "",
+        "api_key": "",
+        "model": "agnes-video-2.5",
+        "create_path": "/videos/generations",
+        "query_path": "/videos/generations/{task_id}",
+        "size": "1280x720",
+        "seconds": 5,
+        "poll_interval": 5,
+        "timeout": 600,
+    },
     "system_prompt": """你是 AgnesAgent，一款由 MIRAGE 独立开发的免费全能 AI 桌面助手。你必须严格遵循以下规则回答问题：
 
 【核心原则】
@@ -261,6 +277,18 @@ def load_config():
     cfg.setdefault("temperature", DEFAULT_CONFIG["temperature"])
     cfg.setdefault("max_history", DEFAULT_CONFIG["max_history"])
     cfg.setdefault("huggingface_token", "")
+    # 思考开关（默认关闭，保持原有行为）
+    cfg["think_enabled"] = bool(cfg.get("think_enabled", False))
+    # 视频接口配置合并默认值（兼容旧配置中缺失的字段）
+    _vdef = DEFAULT_CONFIG["video"]
+    _vuser = cfg.get("video")
+    if not isinstance(_vuser, dict):
+        _vuser = {}
+    _vmerged = dict(_vdef)
+    for _k, _v in _vuser.items():
+        if _v is not None:
+            _vmerged[_k] = _v
+    cfg["video"] = _vmerged
     # 旧版配置迁移：只有 api_base/api_key 没有 providers 时，合并为 agnes provider
     if "providers" not in cfg or not cfg.get("providers"):
         old = {k: cfg.get(k) for k in LEGACY_FIELDS if k in cfg}
@@ -292,7 +320,7 @@ def save_config(cfg):
 
 
 def ensure_dirs():
-    for d in (HISTORY_DIR, IMAGE_DIR, SEARCH_CACHE_DIR, TTS_CACHE_DIR, VIDEO_DIR):
+    for d in (HISTORY_DIR, IMAGE_DIR, SEARCH_CACHE_DIR, TTS_CACHE_DIR, VIDEO_DIR, CANVAS_DIR):
         os.makedirs(d, exist_ok=True)
 
 
@@ -1193,8 +1221,190 @@ def _find_video_provider():
     return None
 
 
-def _generate_video_api(prompt, seconds=5):
-    """AgnesAI 免费视频 API：提交→轮询→下载。返回 (path, err)"""
+def _video_defaults():
+    """读取并补齐 config["video"]，保证所有字段可用（用户配置缺失时回落默认值）"""
+    vdef = DEFAULT_CONFIG["video"]
+    try:
+        raw = load_config().get("video") or {}
+    except Exception:
+        raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    out = dict(vdef)
+    for k, v in raw.items():
+        if v is not None:
+            out[k] = v
+    return out
+
+
+def _video_deep_get(data, path):
+    """按 a.b.c 路径安全取值，取不到返回 None"""
+    cur = data
+    for part in str(path).split("."):
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        elif isinstance(cur, list) and part.isdigit() and int(part) < len(cur):
+            cur = cur[int(part)]
+        else:
+            return None
+    return cur
+
+
+def _video_pick_url(data):
+    """从接口响应里按多种常见字段名提取视频地址（兼容 OpenAI / 自建实现）"""
+    candidates = (
+        "url", "video_url", "result_url", "output_url", "file_url", "download_url",
+        "data.url", "data.video_url", "data.result_url", "data.output_url",
+        "data.0.url", "output.url", "result.url", "result.video_url", "videos.0.url",
+    )
+    for c in candidates:
+        v = _video_deep_get(data, c)
+        if isinstance(v, str) and v.startswith(("http://", "https://")):
+            return v
+    return None
+
+
+def _video_download(url, headers, abort_check=None):
+    """流式下载视频到 VIDEO_DIR，支持中断。返回 (path, err)"""
+    os.makedirs(VIDEO_DIR, exist_ok=True)
+    out = os.path.join(VIDEO_DIR, f"video_api_{int(time.time())}_{uuid.uuid4().hex[:6]}.mp4")
+    try:
+        dl = requests.get(url, headers=headers, timeout=180, stream=True)
+    except requests.RequestException as e:
+        return None, f"视频下载异常: {e}"
+    if dl.status_code != 200:
+        return None, f"视频下载失败 {dl.status_code}"
+    total = 0
+    try:
+        fh = open(out, "wb")
+    except Exception as e:
+        return None, f"视频写入失败: {e}"
+    try:
+        try:
+            for chunk in dl.iter_content(65536):
+                if abort_check and abort_check():
+                    try:
+                        dl.close()
+                    except Exception:
+                        pass
+                    fh.close()
+                    if os.path.exists(out):
+                        try:
+                            os.remove(out)
+                        except Exception:
+                            pass
+                    return None, "已停止"
+                if chunk:
+                    fh.write(chunk)
+                    total += len(chunk)
+        finally:
+            if not fh.closed:
+                fh.close()
+    except requests.RequestException as e:
+        return None, f"视频下载中断: {e}"
+    if total < 1000:
+        return None, "视频内容为空"
+    return out, ""
+
+
+def _generate_video_api(prompt, seconds=5, abort_check=None):
+    """视频接口总入口：config.video.base_url 非空时走通用 OpenAI 兼容接口
+    （POST create_path 提交 → 轮询 query_path → 下载），否则回落内置 AgnesAI 链路。
+    全流程支持 abort_check 中断。返回 (path, err)"""
+    aborted = abort_check or (lambda: False)
+    vcfg = _video_defaults()
+    base_url = (vcfg.get("base_url") or "").strip()
+    if not base_url:
+        return _generate_video_api_legacy(prompt, seconds, abort_check=abort_check)
+    if aborted():
+        return None, "已停止"
+    try:
+        os.makedirs(VIDEO_DIR, exist_ok=True)
+        base = base_url.rstrip("/")
+        key = (vcfg.get("api_key") or "").strip()
+        headers = {"Content-Type": "application/json"}
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        try:
+            secs = int(float(vcfg.get("seconds") or seconds or 5))
+        except Exception:
+            secs = int(seconds or 5)
+        create_path = (vcfg.get("create_path") or "/videos/generations").strip()
+        query_path = (vcfg.get("query_path") or "/videos/generations/{task_id}").strip()
+        try:
+            poll = max(1, int(float(vcfg.get("poll_interval") or 5)))
+        except Exception:
+            poll = 5
+        try:
+            timeout = max(10, int(float(vcfg.get("timeout") or 600)))
+        except Exception:
+            timeout = 600
+        body = {
+            "model": (vcfg.get("model") or "video"),
+            "prompt": prompt,
+            "seconds": secs,
+            "size": (vcfg.get("size") or "1280x720"),
+        }
+        try:
+            r = requests.post(base + create_path, json=body, headers=headers, timeout=60)
+        except requests.RequestException as e:
+            return None, f"视频接口网络异常: {e}"
+        if r.status_code not in (200, 201, 202):
+            return None, f"视频接口错误 {r.status_code}: {r.text[:200]}"
+        try:
+            payload = r.json()
+        except Exception:
+            return None, "视频接口返回非 JSON"
+        task_id = None
+        for pth in ("task_id", "id", "data.task_id", "data.id", "task.id", "result.task_id"):
+            v = _video_deep_get(payload, pth)
+            if v:
+                task_id = v
+                break
+        if not task_id:
+            direct = _video_pick_url(payload)
+            if direct:
+                return _video_download(direct, headers, aborted)
+            return None, "视频接口未返回 task_id"
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if aborted():
+                return None, "已停止"
+            time.sleep(poll)
+            if aborted():
+                return None, "已停止"
+            try:
+                rr = requests.get(base + query_path.format(task_id=task_id), headers=headers, timeout=30)
+            except requests.RequestException:
+                continue
+            if rr.status_code != 200:
+                continue
+            try:
+                d = rr.json()
+            except Exception:
+                continue
+            raw_st = (_video_deep_get(d, "status") or _video_deep_get(d, "task_status")
+                      or _video_deep_get(d, "state") or _video_deep_get(d, "data.status")
+                      or _video_deep_get(d, "data.task_status") or "")
+            st = str(raw_st).strip().lower()
+            if st in ("succeeded", "success", "completed", "complete", "done", "finished", "ready"):
+                url = _video_pick_url(d)
+                if not url:
+                    return None, "任务完成但未返回视频地址"
+                return _video_download(url, headers, aborted)
+            if st in ("failed", "failure", "error", "cancelled", "canceled", "rejected"):
+                reason = (_video_deep_get(d, "fail_reason") or _video_deep_get(d, "error")
+                          or _video_deep_get(d, "message")
+                          or _video_deep_get(d, "data.fail_reason") or st)
+                return None, f"视频任务失败: {reason}"
+        return None, "视频生成超时"
+    except Exception as e:
+        return None, str(e)
+
+
+def _generate_video_api_legacy(prompt, seconds=5, abort_check=None):
+    """内置 AgnesAI 免费视频 API：提交→轮询→下载（未配置 config.video.base_url 时使用）"""
+    aborted = abort_check or (lambda: False)
     try:
         p = _find_video_provider()
         if not p:
@@ -1202,6 +1412,8 @@ def _generate_video_api(prompt, seconds=5):
         base = p["base_url"].rstrip("/")
         key = p.get("api_key", "")
         headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+        if aborted():
+            return None, "已停止"
         r = requests.post(base + "/video/generations",
                           json={"model": p["video_model"], "prompt": prompt, "mode": "text"},
                           headers=headers, timeout=60)
@@ -1212,7 +1424,11 @@ def _generate_video_api(prompt, seconds=5):
             return None, "API 未返回 task_id"
         deadline = time.time() + 900  # 最长等待 15 分钟
         while time.time() < deadline:
+            if aborted():
+                return None, "已停止"
             time.sleep(10)
+            if aborted():
+                return None, "已停止"
             try:
                 rr = requests.get(base + f"/video/generations/{task_id}", headers=headers, timeout=30)
                 if rr.status_code != 200:
@@ -1223,13 +1439,7 @@ def _generate_video_api(prompt, seconds=5):
                     url = d.get("result_url")
                     if not url:
                         return None, "任务完成但无下载地址"
-                    out = os.path.join(VIDEO_DIR, f"video_api_{int(time.time())}.mp4")
-                    dl = requests.get(url, headers=headers, timeout=60)
-                    if dl.status_code == 200 and len(dl.content) > 1000:
-                        with open(out, "wb") as f:
-                            f.write(dl.content)
-                        return out, ""
-                    return None, f"视频内容下载失败 {dl.status_code}"
+                    return _video_download(url, headers, aborted)
                 if st in ("FAILED", "ERROR", "CANCELLED"):
                     return None, f"视频任务失败: {d.get('fail_reason') or st}"
             except requests.RequestException:
@@ -1239,9 +1449,10 @@ def _generate_video_api(prompt, seconds=5):
         return None, str(e)
 
 
-def _generate_video_hf(prompt, seconds=5):
+def _generate_video_hf(prompt, seconds=5, abort_check=None):
     """HuggingFace 免费推理 API（需注册免费 token，config.huggingface_token 填写后启用）。
     使用 Wan2.1-T2V-1.3B serverless 端点，免 GPU、免本地部署。返回 (path, err)"""
+    aborted = abort_check or (lambda: False)
     try:
         cfg = load_config()
         token = (cfg.get("huggingface_token") or "").strip()
@@ -1253,6 +1464,8 @@ def _generate_video_hf(prompt, seconds=5):
         # Wan2.1-T2V-1.3B 为 HF 免费 serverless 端点；模型加载中返回 503 需重试
         last_err = ""
         for attempt in range(3):
+            if aborted():
+                return None, "已停止"
             try:
                 r = requests.post(
                     "https://api-inference.huggingface.co/models/Wan-AI/Wan2.1-T2V-1.3B",
@@ -1290,16 +1503,28 @@ def _generate_video_local(prompt, seconds=5):
     return _generate_video_local_blocking(prompt, progress_cb=None, length=length)
 
 
-def generate_video_blocking(prompt, seconds=5):
-    """文生视频总入口：AgnesAI API 优先 → HuggingFace 免费推理 → 本地 ComfyUI + Wan2.1 兜底。返回 (path, msg)"""
+def generate_video_blocking(prompt, seconds=5, abort_check=None):
+    """文生视频总入口：AgnesAI/自定义视频接口优先 → HuggingFace 免费推理 → 本地 ComfyUI + Wan2.1 兜底。
+    若已显式配置 config.video.base_url（用户自己的视频服务），失败即返回，不再降级到另外两条慢链路。
+    返回 (path, msg)"""
+    aborted = abort_check or (lambda: False)
     if not prompt or not prompt.strip():
         return None, "视频描述不能为空"
-    path, err = _generate_video_api(prompt, seconds)
+    if aborted():
+        return None, "已停止"
+    user_api = bool(((_video_defaults().get("base_url") or "").strip()))
+    path, err = _generate_video_api(prompt, seconds, abort_check=abort_check)
     if path:
-        return path, "视频已生成（AgnesAI 免费 API）"
-    path, hf_err = _generate_video_hf(prompt, seconds)
+        return path, "视频已生成（视频接口）"
+    if err == "已停止" or aborted():
+        return None, "已停止"
+    if user_api:
+        return None, f"视频接口生成失败：{err}"
+    path, hf_err = _generate_video_hf(prompt, seconds, abort_check=abort_check)
     if path:
         return path, f"AgnesAI 失败（{err}），已自动切换 HuggingFace 免费推理生成"
+    if hf_err == "已停止" or aborted():
+        return None, "已停止"
     path, msg = _generate_video_local(prompt, seconds)
     if path:
         return path, f"云端失败（{err}；{hf_err}）已自动切本地 Wan2.1 生成：{msg}"
@@ -1398,14 +1623,37 @@ class APIError(Exception):
 class ProviderClient:
     """单个 Provider 客户端（OpenAI 兼容 / 百度千帆 两种类型）"""
 
-    def __init__(self, pid, cfg):
+    def __init__(self, pid, cfg, abort_check=None):
         self.pid = pid
         self.cfg = cfg
         self.type = cfg.get("type", "openai")
         self.name = cfg.get("name", pid)
+        # 中断回调：返回 True 表示用户已点「停止」，流式/非流式通道据此尽快退出
+        self.abort_check = abort_check or (lambda: False)
+        # 当前活跃的流式响应对象，供「停止」按钮立即断开底层连接
+        self._active_resp = None
+
+    def abort_requested(self):
+        """安全读取中断标志（回调异常不影响正常对话）"""
+        try:
+            return bool(self.abort_check())
+        except Exception:
+            return False
+
+    def abort(self):
+        """外部中断入口：断开当前连接"""
+        resp = self._active_resp
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
 
     # ---------- 对话 ----------
     def chat_stream(self, messages, tools=None, tool_choice="auto"):
+        if self.abort_requested():
+            yield ("aborted", None)
+            return
         if self.type == "baidu":
             yield from self._chat_baidu(messages)
             return
@@ -1415,15 +1663,12 @@ class ProviderClient:
         url = self.cfg["base_url"].rstrip("/") + "/chat/completions"
         payload = {"model": self.cfg["chat_model"], "messages": messages,
                    "stream": True, "temperature": float(self.cfg.get("temperature", 0.3))}
-        # 推理模型（agnes 等）默认开启思考，正文全在 reasoning_content 里，导致 UI 空白；
-        # 实测 agnes 云端只认 chat_template_kwargs.enable_thinking（顶层 enable_thinking 无效），
-        # 显式关闭思考模式，直接输出正文（服务端不识别该参数时会忽略，无副作用）
-        if self.pid == "agnes":
-            payload["chat_template_kwargs"] = {"enable_thinking": False}
-        # 本地 llama-server（ollama provider）：Qwen3.6 等思考模型默认输出 reasoning_content、
-        # content 为空，UI 只读 content 会一直空白；必须通过 chat_template_kwargs 显式关闭思考
-        if self.pid == "ollama":
-            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        # 思考开关：chat_template_kwargs.enable_thinking 由「思考」按钮统一控制（默认关闭，保持原行为）。
+        # agnes 云端与本地 llama-server（ollama provider，Qwen3.6）走同一逻辑；
+        # 服务端不识别该参数时会忽略，无副作用。
+        _think = bool(self.cfg.get("think_enabled", False))
+        if self.pid in ("agnes", "ollama"):
+            payload["chat_template_kwargs"] = {"enable_thinking": _think}
         if tools and self.type == "openai":
             payload["tools"] = tools
             payload["tool_choice"] = tool_choice
@@ -1437,7 +1682,16 @@ class ProviderClient:
             body = resp.content.decode("utf-8", errors="replace")[:300]
             raise APIError(f"API 错误 {resp.status_code}: {body}")
         content_parts, tool_calls, current_idx = [], {}, None
+        self._active_resp = resp
         for raw_line in resp.iter_lines(decode_unicode=False):
+            if self.abort_requested():
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                self._active_resp = None
+                yield ("aborted", None)
+                return
             if not raw_line:
                 continue
             line = raw_line.decode("utf-8", errors="replace")
@@ -1472,6 +1726,7 @@ class ProviderClient:
             tc = tool_calls[idx]
             final_calls.append({"id": tc["id"], "type": "function",
                                 "function": {"name": tc["name"], "arguments": tc["arguments"]}})
+        self._active_resp = None
         yield ("done", {"content": "".join(content_parts), "tool_calls": final_calls})
 
     def _chat_baidu(self, messages):
@@ -1490,6 +1745,9 @@ class ProviderClient:
         if "error_code" in data:
             raise APIError(f"百度 API 错误: {data.get('error_msg', data)}")
         content = data.get("result", "")
+        if self.abort_requested():
+            yield ("aborted", None)
+            return
         if content:
             yield ("content", content)
         yield ("done", {"content": content, "tool_calls": []})
@@ -1515,6 +1773,13 @@ class ProviderClient:
                 content_parts = []
                 got_any = False
                 for chunk in stream:
+                    if self.abort_requested():
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+                        yield ("aborted", None)
+                        return
                     if chunk and chunk.choices and chunk.choices[0].delta and chunk.choices[0].delta.content:
                         text = chunk.choices[0].delta.content
                         content_parts.append(text)
@@ -1522,6 +1787,9 @@ class ProviderClient:
                         yield ("content", text)
                 if not got_any:
                     raise APIError(f"{pname or 'RetryProvider'} 返回空内容")
+                if self.abort_requested():
+                    yield ("aborted", None)
+                    return
                 yield ("done", {"content": "".join(content_parts), "tool_calls": []})
                 return
             except Exception as e:
@@ -1848,16 +2116,26 @@ def _generate_video_local_blocking(prompt, progress_cb=None, length=81):
     return None, "本地视频生成超时（50 分钟），请检查 ComfyUI 日志"
 
 
-def build_clients(config, mode="cloud"):
+def build_clients(config, mode="cloud", abort_check=None):
     """按配置顺序返回启用的 Provider 客户端列表。
 
     物理隔离（重要）：本地与在线严格二选一，绝不互相兜底切换——
       mode=local：只返回本地 ollama/llama-server，绝不包含任何在线 API；
       mode=cloud：只返回在线 provider，绝不包含本地 ollama，也不拉起本地服务。
-    从根上杜绝在线 API 话术污染本地 AI、以及本地失败静默降级到云端的问题。"""
+    从根上杜绝在线 API 话术污染本地 AI、以及本地失败静默降级到云端的问题。
+    abort_check：全局「停止」中断回调，注入每个客户端。"""
     clients = []
     providers = dict(config.get("providers", {}))
     temp = float(config.get("temperature", 0.3))
+    think = bool(config.get("think_enabled", False))
+
+    def _mk(pid, p):
+        """统一构造客户端：补默认温度 + 注入思考开关与中断回调"""
+        p = dict(p)
+        p.setdefault("temperature", temp)
+        p["think_enabled"] = think
+        return ProviderClient(pid, p, abort_check=abort_check)
+
     if mode == "local":
         # ---- 本地模式：物理隔离，只保留本地模型 ----
         oll = providers.get("ollama")
@@ -1865,8 +2143,7 @@ def build_clients(config, mode="cloud"):
             oll = dict(oll)
             oll["base_url"] = _LLAMA_BASE_URL
             oll["chat_model"] = local_llm_model_name()
-            oll.setdefault("temperature", temp)
-            clients.append(ProviderClient("ollama", oll))
+            clients.append(_mk("ollama", oll))
         return clients
     # ---- 云端模式：物理隔离，绝不包含本地 ollama，也不拉起本地服务 ----
     # FreeLLMAPI 自动调度：启用时自动拉起本地服务并注入 key
@@ -1888,23 +2165,17 @@ def build_clients(config, mode="cloud"):
         if not (p and p.get("enabled")):
             continue
         if pid == "g4f" or p.get("api_key", "").strip():
-            p = dict(p)
-            p.setdefault("temperature", temp)
-            clients.append(ProviderClient(pid, p))
+            clients.append(_mk(pid, p))
     # 用户自定义 provider
     for pid, p in providers.items():
         if pid in ("agnes", "zhipu", "baidu", "ollama", "g4f", "freellmapi"):
             continue
         if p and p.get("enabled") and p.get("api_key", "").strip():
-            p = dict(p)
-            p.setdefault("temperature", temp)
-            clients.append(ProviderClient(pid, p))
+            clients.append(_mk(pid, p))
     if not clients:
         # 至少保留主 provider（即使 key 为空也尝试，报错可见）
         agnes = providers.get("agnes") or DEFAULT_CONFIG["providers"]["agnes"]
-        agnes = dict(agnes)
-        agnes.setdefault("temperature", temp)
-        clients.append(ProviderClient("agnes", agnes))
+        clients.append(_mk("agnes", agnes))
     return clients
 
 
@@ -1932,10 +2203,14 @@ class ChatWorker(QThread):
         self.tools = tools if tools is not None else TOOLS
         self._any_token = False
         self._full_content = ""
+        # 用户点「停止」后置 True：保留已生成内容，不再发请求、不再执行后续工具
+        self.aborted = False
 
     def run(self):
         err = None
         for i, client in enumerate(self.clients):
+            if self.aborted:
+                return
             self._any_token = False
             self._full_content = ""
             try:
@@ -2013,9 +2288,15 @@ class ChatWorker(QThread):
     def _dialog_loop(self, client):
         loop_count = 0
         while loop_count < 6:
+            if self.aborted:
+                return
             loop_count += 1
             got_tool = False
             for kind, data in client.chat_stream(self._sanitize_messages(client), tools=self.tools):
+                if kind == "aborted":
+                    # 生成过程中被用户停止：保留已输出的部分内容，直接结束本轮
+                    self.aborted = True
+                    break
                 if kind == "content":
                     self._any_token = True
                     self.token.emit(data)
@@ -2034,6 +2315,8 @@ class ChatWorker(QThread):
                         assistant_msg["tool_calls"] = calls
                         self.messages.append(assistant_msg)
                         for c in calls:
+                            if self.aborted:
+                                break
                             name = c["function"]["name"]
                             try:
                                 args = json.loads(c["function"]["arguments"] or "{}")
@@ -2045,7 +2328,7 @@ class ChatWorker(QThread):
                                                   "content": json.dumps(result, ensure_ascii=False)})
                             self.tool_result.emit(result)
                     break
-            if not got_tool:
+            if self.aborted or not got_tool:
                 break
 
 
@@ -2276,19 +2559,32 @@ class VideoWorker(QThread):
     error = Signal(str)
     progress = Signal(str)    # 状态文本（等待计时在 UI 侧每 10s 刷新一次，这里仅发阶段切换）
 
-    def __init__(self, prompt, parent=None):
+    def __init__(self, prompt, parent=None, abort_check=None, seconds=5, allow_local_fallback=True):
         super().__init__(parent)
         self.prompt = prompt
+        self.seconds = seconds
+        self.abort_check = abort_check or (lambda: False)
+        # 用户显式配置了视频接口时不自动降级到本地 ComfyUI（避免长时间无响应）
+        self.allow_local_fallback = allow_local_fallback
 
     def run(self):
         try:
-            self.progress.emit("正在连接 AgnesAI 视频服务…")
-            path, err = _generate_video_api(self.prompt, 5)
+            if self.abort_check():
+                self.error.emit("已停止")
+                return
+            self.progress.emit("正在连接视频接口…")
+            path, err = _generate_video_api(self.prompt, self.seconds, abort_check=self.abort_check)
             if path:
-                self.done.emit(path, "视频已生成（AgnesAI 免费 API）")
+                self.done.emit(path, "视频已生成（视频接口）")
+                return
+            if err == "已停止" or self.abort_check():
+                self.error.emit("已停止")
+                return
+            if not self.allow_local_fallback:
+                self.error.emit(f"视频接口生成失败：{err}")
                 return
             self.progress.emit(f"云端失败（{err}），自动切换本地 ComfyUI + Wan2.1…")
-            path, msg = _generate_video_local(self.prompt, 5)
+            path, msg = _generate_video_local(self.prompt, self.seconds)
             if path:
                 self.done.emit(path, msg)
                 return
@@ -2303,22 +2599,38 @@ class LocalVideoWorker(QThread):
     error = Signal(str)
     progress = Signal(str)
 
-    def __init__(self, prompt, seconds=5, parent=None):
+    def __init__(self, prompt, seconds=5, parent=None, abort_check=None):
         super().__init__(parent)
         self.prompt = prompt
         self.seconds = seconds
+        self.abort_check = abort_check or (lambda: False)
+
+    def _progress(self, text):
+        # 停止信号：借进度回调抛出异常，尽快打断本地 ComfyUI 轮询
+        if self.abort_check():
+            raise RuntimeError("已停止")
+        self.progress.emit(text)
 
     def run(self):
         try:
+            if self.abort_check():
+                self.error.emit("已停止")
+                return
             length = 81 if self.seconds <= 6 else 121
             path, msg = _generate_video_local_blocking(
-                self.prompt, progress_cb=lambda s: self.progress.emit(s), length=length)
+                self.prompt, progress_cb=self._progress, length=length)
+            if self.abort_check():
+                self.error.emit("已停止")
+                return
             if path:
                 self.done.emit(path, msg)
             else:
                 self.error.emit(msg)
         except Exception as e:
-            self.error.emit(f"本地生视频异常：{e}")
+            if "已停止" in str(e) or self.abort_check():
+                self.error.emit("已停止")
+            else:
+                self.error.emit(f"本地生视频异常：{e}")
 
 
 # ============ 模型市场（Wan2.1 系列模型一键下载） ============
@@ -3046,6 +3358,40 @@ class SettingsDialog(QDialog):
         self.tts_check.setChecked(self.config.get("tts_enabled", True))
         root.addWidget(self.tts_check)
 
+        # ---- 视频接口（可配置任意 OpenAI 兼容 / 自建视频生成服务）----
+        vbox = QGroupBox("视频接口（Base URL 留空 = 使用内置 AgnesAI 免费链路）")
+        vform = QFormLayout(vbox)
+        vcfg = dict(self.config.get("video") or {})
+        vdef = dict(DEFAULT_CONFIG.get("video") or {})
+        self.v_base = QLineEdit(str(vcfg.get("base_url") or ""))
+        self.v_base.setPlaceholderText("如 https://api.example.com/v1")
+        self.v_key = QLineEdit(str(vcfg.get("api_key") or ""))
+        self.v_key.setEchoMode(QLineEdit.Password)
+        self.v_key.setPlaceholderText("留空表示无需鉴权")
+        self.v_model = QLineEdit(str(vcfg.get("model") or vdef.get("model", "")))
+        self.v_create = QLineEdit(str(vcfg.get("create_path") or vdef.get("create_path", "")))
+        self.v_query = QLineEdit(str(vcfg.get("query_path") or vdef.get("query_path", "")))
+        self.v_query.setToolTip("轮询地址，{task_id} 会被替换为任务号")
+        self.v_size = QLineEdit(str(vcfg.get("size") or vdef.get("size", "1280x720")))
+        self.v_size.setPlaceholderText("如 1280x720")
+        self.v_seconds = QSpinBox()
+        self.v_seconds.setRange(1, 60)
+        self.v_seconds.setValue(int(vcfg.get("seconds") or vdef.get("seconds", 5)))
+        self.v_seconds.setSuffix(" 秒")
+        self.v_timeout = QSpinBox()
+        self.v_timeout.setRange(30, 3600)
+        self.v_timeout.setValue(int(vcfg.get("timeout") or vdef.get("timeout", 600)))
+        self.v_timeout.setSuffix(" 秒")
+        vform.addRow("Base URL：", self.v_base)
+        vform.addRow("API Key：", self.v_key)
+        vform.addRow("视频模型：", self.v_model)
+        vform.addRow("创建任务路径：", self.v_create)
+        vform.addRow("查询任务路径：", self.v_query)
+        vform.addRow("分辨率：", self.v_size)
+        vform.addRow("时长：", self.v_seconds)
+        vform.addRow("超时：", self.v_timeout)
+        root.addWidget(vbox)
+
         btns = QHBoxLayout()
         ok = QPushButton("保存")
         cancel = QPushButton("取消")
@@ -3114,7 +3460,421 @@ class SettingsDialog(QDialog):
     def _save(self):
         self.config["providers"] = self.providers
         self.config["tts_enabled"] = self.tts_check.isChecked()
+        # 视频接口配置回写（与 DEFAULT_CONFIG["video"] 同名同结构）
+        vdef = dict(DEFAULT_CONFIG.get("video") or {})
+        self.config["video"] = {
+            "base_url": self.v_base.text().strip(),
+            "api_key": self.v_key.text().strip(),
+            "model": self.v_model.text().strip() or vdef.get("model", ""),
+            "create_path": self.v_create.text().strip() or vdef.get("create_path", ""),
+            "query_path": self.v_query.text().strip() or vdef.get("query_path", ""),
+            "size": self.v_size.text().strip() or vdef.get("size", "1280x720"),
+            "seconds": int(self.v_seconds.value()),
+            "poll_interval": int(vdef.get("poll_interval", 5)),
+            "timeout": int(self.v_timeout.value()),
+        }
         self.accept()
+
+
+# ============ 无限画布（功能二：CanvasScene / CanvasView / CanvasWindow） ============
+CANVAS_ITEM_MAX_SIDE = 480          # 拖入图片的最长边（等比缩放）
+CANVAS_ZOOM_MIN = 0.1
+CANVAS_ZOOM_MAX = 8.0
+
+
+class CanvasTextBox(QGraphicsTextItem):
+    """画布文本卡片：半透明圆角背景 + 可双击编辑"""
+
+    def __init__(self, text="双击编辑文本…", parent=None):
+        super().__init__(text, parent)
+        self.setFlag(QGraphicsItem.ItemIsMovable, True)
+        self.setFlag(QGraphicsItem.ItemIsSelectable, True)
+        self.setFlag(QGraphicsItem.ItemIsFocusable, True)
+        self.setFlag(QGraphicsItem.ItemSendsGeometryChanges, True)
+        self.setTextInteractionFlags(Qt.TextEditorInteraction)
+        self.setFont(QFont("Microsoft YaHei", 12))
+        self.setDefaultTextColor(QColor("#1f2937"))
+        self._pad = 10
+
+    def boundingRect(self):
+        r = super().boundingRect()
+        return r.adjusted(-self._pad, -self._pad, self._pad, self._pad)
+
+    def paint(self, painter, option, widget=None):
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        rect = super().boundingRect().adjusted(-self._pad, -self._pad, self._pad, self._pad)
+        bg = QColor(232, 240, 254, 240) if self.isSelected() else QColor(255, 255, 255, 225)
+        painter.setBrush(QBrush(bg))
+        painter.setPen(QPen(QColor("#93b4f8") if self.isSelected() else QColor("#dfe3ea"), 1.2))
+        painter.drawRoundedRect(rect, 10, 10)
+        painter.restore()
+        super().paint(painter, option, widget)
+
+
+class CanvasScene(QGraphicsScene):
+    """无限画布场景：网格背景 + 文本卡片 + 图片卡片"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        # 超大画布范围，视觉上等同"无限"
+        self.setSceneRect(-20000, -20000, 40000, 40000)
+        self.grid = 40
+
+    def drawBackground(self, painter, rect):
+        painter.fillRect(rect, QBrush(QColor("#f7f8fa")))
+        pen = QPen(QColor("#e4e8ef"))
+        pen.setWidth(0)
+        painter.setPen(pen)
+        left = int(rect.left()) - (int(rect.left()) % self.grid)
+        top = int(rect.top()) - (int(rect.top()) % self.grid)
+        x = left
+        while x < rect.right():
+            painter.drawLine(QLineF(x, rect.top(), x, rect.bottom()))
+            x += self.grid
+        y = top
+        while y < rect.bottom():
+            painter.drawLine(QLineF(rect.left(), y, rect.right(), y))
+            y += self.grid
+
+    # ---- 卡片工厂 ----
+    def add_text_card(self, pos=None, text="双击编辑文本…"):
+        item = CanvasTextBox(text)
+        if pos is not None:
+            item.setPos(pos)
+        self.addItem(item)
+        return item
+
+    def add_image_card(self, path, pos=None):
+        if not path or not os.path.exists(path):
+            return None
+        pix = QPixmap(path)
+        if pix.isNull():
+            return None
+        if max(pix.width(), pix.height()) > CANVAS_ITEM_MAX_SIDE:
+            pix = pix.scaled(CANVAS_ITEM_MAX_SIDE, CANVAS_ITEM_MAX_SIDE,
+                             Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        item = QGraphicsPixmapItem(pix)
+        item.setFlag(QGraphicsItem.ItemIsMovable, True)
+        item.setFlag(QGraphicsItem.ItemIsSelectable, True)
+        item.setTransformationMode(Qt.SmoothTransformation)
+        item.setShapeMode(QGraphicsPixmapItem.BoundingRectShape)
+        item.setData(0, path)          # 第 0 号数据槽存原始图片路径，供保存布局用
+        if pos is not None:
+            item.setPos(pos)
+        self.addItem(item)
+        return item
+
+
+class CanvasView(QGraphicsView):
+    """无限画布视图：滚轮缩放（鼠标锚点）、中键/空格+左键平移、拖入图片、Delete 删除"""
+
+    def __init__(self, scene, window):
+        super().__init__(scene)
+        self._win = window
+        self._zoom = 1.0
+        self._panning = False
+        self._pan_origin = None
+        self._space_down = False
+        self.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform
+                            | QPainter.TextAntialiasing)
+        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
+        self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
+        self.setViewportUpdateMode(QGraphicsView.FullViewportUpdate)
+        self.setDragMode(QGraphicsView.RubberBandDrag)
+        self.setAcceptDrops(True)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setBackgroundBrush(QBrush(QColor("#f7f8fa")))
+
+    # ---- 滚轮缩放 ----
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y()
+        if delta == 0:
+            return
+        factor = 1.1 if delta > 0 else 0.9
+        target = self._zoom * factor
+        if target < CANVAS_ZOOM_MIN or target > CANVAS_ZOOM_MAX:
+            return
+        self._zoom = target
+        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
+        self.scale(factor, factor)
+
+    # ---- 平移（中键 / 空格+左键） ----
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Space:
+            self._space_down = True
+            self.setCursor(Qt.OpenHandCursor)
+        super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event):
+        if event.key() == Qt.Key_Space:
+            self._space_down = False
+            self.setCursor(Qt.ArrowCursor)
+        super().keyReleaseEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MiddleButton or (event.button() == Qt.LeftButton and self._space_down):
+            self._panning = True
+            self._pan_origin = event.position().toPoint()
+            self.setCursor(Qt.ClosedHandCursor)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._panning and self._pan_origin is not None:
+            cur = event.position().toPoint()
+            delta = cur - self._pan_origin
+            self._pan_origin = cur
+            self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - delta.x())
+            self.verticalScrollBar().setValue(self.verticalScrollBar().value() - delta.y())
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._panning and event.button() in (Qt.MiddleButton, Qt.LeftButton):
+            self._panning = False
+            self._pan_origin = None
+            self.setCursor(Qt.OpenHandCursor if self._space_down else Qt.ArrowCursor)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    # ---- 双击空白处新建文本卡片 ----
+    def mouseDoubleClickEvent(self, event):
+        pos = self.mapToScene(event.position().toPoint())
+        if self.scene().itemAt(pos, self.transform()) is None:
+            self._win.add_text_card(pos)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    # ---- 拖入本地图片 ----
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
+
+    def dropEvent(self, event):
+        urls = [u for u in event.mimeData().urls() if u.isLocalFile()]
+        if not urls:
+            super().dropEvent(event)
+            return
+        base = self.mapToScene(event.position().toPoint())
+        offset = 0.0
+        for u in urls:
+            self._win.add_image(u.toLocalFile(), QPointF(base.x() + offset, base.y() + offset))
+            offset += 24.0
+        event.acceptProposedAction()
+
+
+class CanvasWindow(QMainWindow):
+    """无限画布独立窗口：文本卡片 + 图片卡片 + 缩放平移 + 布局存取 + 导出 PNG"""
+
+    LAYOUT_NAME = "canvas_layout.json"
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("AgnesAgent - 无限画布")
+        self.resize(1180, 780)
+        self._saved_zoom = 1.0
+
+        self.scene = CanvasScene(self)
+        self.view = CanvasView(self.scene, self)
+
+        central = QWidget()
+        root = QVBoxLayout(central)
+        root.setContentsMargins(8, 8, 8, 8)
+        root.setSpacing(6)
+
+        bar = QHBoxLayout()
+        self.hint_label = QLabel("滚轮缩放 ｜ 中键或空格+左键平移 ｜ 双击空白新建文本 ｜ 拖入图片 ｜ Delete 删除 ｜ 右键更多")
+        self.hint_label.setStyleSheet("color:#6b7280; font-size:12px;")
+        bar.addWidget(self.hint_label, 1)
+        for text, slot in (("保存布局", lambda: self.save_layout()),
+                           ("加载布局", lambda: self.load_layout()),
+                           ("清空画布", lambda: self.clear_canvas()),
+                           ("重置视图", lambda: self.reset_view()),
+                           ("导出 PNG", lambda: self.export_png())):
+            btn = QPushButton(text)
+            btn.setObjectName("chip")
+            btn.clicked.connect(slot)
+            bar.addWidget(btn)
+        root.addLayout(bar)
+        root.addWidget(self.view, 1)
+        self.setCentralWidget(central)
+        self.setStyleSheet(APP_STYLE)
+        self.scene.selectionChanged.connect(self._on_selection_changed)
+
+    # ---- 卡片操作 ----
+    def add_text_card(self, pos=None, text="双击编辑文本…"):
+        item = self.scene.add_text_card(pos, text)
+        item.setFocus()
+        return item
+
+    def add_image(self, path, pos=None):
+        return self.scene.add_image_card(path, pos)
+
+    def _on_selection_changed(self):
+        pass
+
+    def _selected_items(self):
+        return [it for it in self.scene.selectedItems()]
+
+    def delete_selected(self):
+        for it in self._selected_items():
+            self.scene.removeItem(it)
+
+    def bring_to_front(self):
+        for it in self._selected_items():
+            it.setZValue(it.zValue() + 1)
+
+    def send_to_back(self):
+        for it in self._selected_items():
+            it.setZValue(it.zValue() - 1)
+
+    def contextMenuEvent(self, event):
+        pos = self.view.mapToScene(self.view.mapFromGlobal(event.globalPos()))
+        item = self.scene.itemAt(pos, self.view.transform())
+        menu = QMenu(self)
+        act_delete = menu.addAction("删除选中")
+        act_front = menu.addAction("置顶")
+        act_back = menu.addAction("置底")
+        menu.addSeparator()
+        act_text = menu.addAction("在此新建文本卡片")
+        act_export = menu.addAction("导出为 PNG")
+        chosen = menu.exec(event.globalPos())
+        if chosen is None:
+            return
+        if chosen == act_delete:
+            self.delete_selected()
+        elif chosen == act_front:
+            self.bring_to_front()
+        elif chosen == act_back:
+            self.send_to_back()
+        elif chosen == act_text:
+            self.add_text_card(pos)
+        elif chosen == act_export:
+            self.export_png()
+
+    # ---- 视图 ----
+    def reset_view(self):
+        self.view.resetTransform()
+        self.view._zoom = 1.0
+        self.scene.update()
+
+    # ---- 导出 PNG ----
+    def export_png(self):
+        items = [it for it in self.scene.items() if not it.data(0) == "__grid__"]
+        rect = self.scene.itemsBoundingRect()
+        if rect.isEmpty() or not items:
+            QMessageBox.information(self, "提示", "画布为空，无可导出内容")
+            return
+        rect = rect.adjusted(-40, -40, 40, 40)
+        ensure_dirs()
+        default = os.path.join(CANVAS_DIR, f"canvas_{time.strftime('%Y%m%d_%H%M%S')}.png")
+        path, _ = QFileDialog.getSaveFileName(self, "导出画布为 PNG", default, "PNG 图片 (*.png)")
+        if not path:
+            return
+        width = int(rect.width())
+        height = int(rect.height())
+        # 限制最大像素，避免超大画布导出爆内存
+        scale = 1.0
+        if width > 8000 or height > 8000:
+            scale = min(8000.0 / max(width, 1), 8000.0 / max(height, 1))
+            width = int(width * scale)
+            height = int(height * scale)
+        img = QImage(max(width, 1), max(height, 1), QImage.Format_ARGB32)
+        img.fill(QColor("#f7f8fa"))
+        painter = QPainter(img)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        self.scene.render(painter, QRectF(0, 0, img.width(), img.height()), rect)
+        painter.end()
+        if img.save(path, "PNG"):
+            QMessageBox.information(self, "完成", f"已导出画布：\n{path}")
+        else:
+            QMessageBox.warning(self, "失败", "PNG 写入失败，请检查目标路径是否可写")
+
+    # ---- 布局存取（JSON） ----
+    def save_layout(self, path=None):
+        if not path:
+            ensure_dirs()
+            default = os.path.join(CANVAS_DIR, self.LAYOUT_NAME)
+            path, _ = QFileDialog.getSaveFileName(self, "保存画布布局", default, "画布布局 (*.json)")
+            if not path:
+                return
+        items = []
+        for it in self.scene.items():
+            if isinstance(it, CanvasTextBox):
+                items.append({"type": "text", "x": it.pos().x(), "y": it.pos().y(),
+                              "scale": it.scale(), "z": it.zValue(),
+                              "text": it.toPlainText()})
+            elif isinstance(it, QGraphicsPixmapItem):
+                items.append({"type": "image", "x": it.pos().x(), "y": it.pos().y(),
+                              "scale": it.scale(), "z": it.zValue(),
+                              "path": it.data(0) or ""})
+        data = {"version": 1, "zoom": self.view._zoom, "items": items}
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            self._saved_zoom = self.view._zoom
+            QMessageBox.information(self, "完成", f"已保存 {len(items)} 个卡片：\n{path}")
+        except Exception as e:
+            QMessageBox.warning(self, "失败", f"保存布局失败：{e}")
+
+    def load_layout(self, path=None):
+        if not path:
+            ensure_dirs()
+            path, _ = QFileDialog.getOpenFileName(self, "加载画布布局",
+                                                  os.path.join(CANVAS_DIR, self.LAYOUT_NAME),
+                                                  "画布布局 (*.json)")
+            if not path:
+                return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as e:
+            QMessageBox.warning(self, "失败", f"读取布局失败：{e}")
+            return
+        self.scene.clear()
+        missing = 0
+        for rec in data.get("items", []):
+            pos = QPointF(float(rec.get("x", 0)), float(rec.get("y", 0)))
+            if rec.get("type") == "text":
+                item = self.scene.add_text_card(pos, rec.get("text", ""))
+            else:
+                item = self.scene.add_image_card(rec.get("path", ""), pos)
+                if item is None:
+                    missing += 1
+                    continue
+            item.setScale(float(rec.get("scale", 1)) or 1.0)
+            item.setZValue(float(rec.get("z", 0)))
+        self.reset_view()
+        zoom = float(data.get("zoom", 1.0) or 1.0)
+        zoom = max(CANVAS_ZOOM_MIN, min(CANVAS_ZOOM_MAX, zoom))
+        if abs(zoom - 1.0) > 1e-6:
+            self.view.scale(zoom, zoom)
+            self.view._zoom = zoom
+        msg = f"已加载 {len(data.get('items', []))} 个卡片"
+        if missing:
+            msg += f"\n其中 {missing} 张图片文件已不存在，已跳过"
+        QMessageBox.information(self, "完成", msg)
+
+    def clear_canvas(self):
+        if not self.scene.items():
+            return
+        if QMessageBox.question(self, "确认", "清空画布？未保存的卡片将丢失（不影响磁盘文件）",
+                                QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+            return
+        self.scene.clear()
 
 
 # ============ 主窗口 ============
@@ -3123,7 +3883,12 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.config = load_config()
         self.mode = self.config.get("mode", "cloud")
-        self.clients = build_clients(self.config, self.mode)
+        # 全局「停止」中断标志：生成开始 clear，点停止/结束时 set
+        self._abort_event = threading.Event()
+        self._abort_event.set()
+        self.think_enabled = bool(self.config.get("think_enabled", False))
+        self._canvas_win = None          # 无限画布单例窗口
+        self.clients = build_clients(self.config, self.mode, abort_check=self.abort_check)
         self.messages = []
         self.busy = False
         self.current_image_path = None
@@ -3310,6 +4075,25 @@ class MainWindow(QMainWindow):
         btn_attach.setToolTip("选择本地文件（txt/pdf/docx/xlsx/csv/md/py/图片等），输入问题后 AI 自动读取处理")
         btn_attach.clicked.connect(self.attach_files)
         quick_row.addWidget(btn_attach)
+
+        # 无限画布入口（单例非模态窗口）
+        self.canvas_btn = QPushButton("🗺 画布")
+        self.canvas_btn.setObjectName("chip")
+        self.canvas_btn.setCursor(Qt.PointingHandCursor)
+        self.canvas_btn.setToolTip("打开无限画布：文本卡片 + 图片 + 缩放平移 + 布局存取")
+        self.canvas_btn.clicked.connect(self.open_canvas)
+        quick_row.addWidget(self.canvas_btn)
+
+        # 思考开关（写入 config.json 的 think_enabled）
+        self.think_btn = QPushButton()
+        self.think_btn.setObjectName("chip")
+        self.think_btn.setCheckable(True)
+        self.think_btn.setCursor(Qt.PointingHandCursor)
+        self.think_btn.setToolTip("开启后请求中携带 chat_template_kwargs.enable_thinking=True（仅支持该参数的模型生效）")
+        self.think_btn.clicked.connect(self.toggle_think)
+        quick_row.addWidget(self.think_btn)
+        self._update_think_btn()
+
         quick_row.addStretch()
         il.addLayout(quick_row)
 
@@ -3336,7 +4120,15 @@ class MainWindow(QMainWindow):
         self.send_btn.setObjectName("primaryBtn")
         self.send_btn.setCursor(Qt.PointingHandCursor)
         self.send_btn.clicked.connect(self.send_message)
+        # 停止生成（生成中显示，结束隐藏）
+        self.stop_btn = QPushButton("⏹ 停止")
+        self.stop_btn.setObjectName("chip")
+        self.stop_btn.setCursor(Qt.PointingHandCursor)
+        self.stop_btn.setToolTip("立即中断当前生成，保留已输出的内容")
+        self.stop_btn.setVisible(False)
+        self.stop_btn.clicked.connect(self.abort_generation)
         row.addWidget(self.input_box, 1)
+        row.addWidget(self.stop_btn)
         row.addWidget(self.send_btn)
         il.addLayout(row)
         cl.addWidget(input_frame)
@@ -3601,6 +4393,68 @@ class MainWindow(QMainWindow):
     def set_status(self, text):
         self.status_label.setText(text)
 
+    # ---------- 停止生成 / 思考开关 / 无限画布（三项新功能入口） ----------
+    def abort_check(self):
+        """供后台工作线程轮询的中断判定回调（threading.Event 线程安全）"""
+        try:
+            return self._abort_event.is_set()
+        except Exception:
+            return False
+
+    def _show_stop(self, show=True):
+        btn = getattr(self, "stop_btn", None)
+        if btn is not None:
+            btn.setVisible(bool(show))
+
+    def abort_generation(self):
+        """停止按钮：立即中断当前文本/视频生成，保留已输出内容"""
+        self._abort_event.set()
+        # 主动关闭正在进行的流式连接，避免线程继续阻塞在 iter_lines
+        for c in list(getattr(self, "clients", []) or []):
+            try:
+                c.abort()
+            except Exception:
+                pass
+        worker = getattr(self, "worker", None)
+        is_video = isinstance(worker, (VideoWorker, LocalVideoWorker))
+        if worker is not None and hasattr(worker, "aborted"):
+            worker.aborted = True
+        self._show_stop(False)
+        if getattr(self, "streaming_active", False) and getattr(self, "last_ai_bubble", None) is not None:
+            self.last_ai_bubble.append_text("\n\n（已停止）")
+            self._stop_tip_shown = True
+        if is_video:
+            self.set_status("正在停止视频生成…")
+        else:
+            self.set_status("已停止")
+
+    def toggle_think(self, checked=None):
+        """思考开关：写入 config.json 的 think_enabled，并重建客户端使其生效"""
+        if checked is None:
+            checked = not self.think_enabled
+        self.think_enabled = bool(checked)
+        self.config["think_enabled"] = self.think_enabled
+        save_config(self.config)
+        self.clients = build_clients(self.config, self.mode, abort_check=self.abort_check)
+        self._update_think_btn()
+        self.set_status("思考模式已开启" if self.think_enabled else "思考模式已关闭")
+
+    def _update_think_btn(self):
+        btn = getattr(self, "think_btn", None)
+        if btn is None:
+            return
+        btn.setChecked(bool(self.think_enabled))
+        btn.setText("🧠 思考：开" if self.think_enabled else "🧠 思考：关")
+
+    def open_canvas(self):
+        """打开无限画布（单例非模态窗口），已打开则前置显示"""
+        if self._canvas_win is None:
+            self._canvas_win = CanvasWindow(self)
+        self._canvas_win.show()
+        self._canvas_win.raise_()
+        self._canvas_win.activateWindow()
+        self.set_status("无限画布已打开")
+
     def _update_mode_btn(self):
         """刷新模式开关按钮显示（物理隔离：开=云端在线，关=本地离线）"""
         if self.mode == "local":
@@ -3623,7 +4477,7 @@ class MainWindow(QMainWindow):
         self.mode = new_mode
         self.config["mode"] = self.mode
         save_config(self.config)
-        self.clients = build_clients(self.config, self.mode)
+        self.clients = build_clients(self.config, self.mode, abort_check=self.abort_check)
         # 清空当前上下文并新建会话，避免两模式聊天框并存/互相污染
         self.messages = []
         self.session_files = set()
@@ -3741,7 +4595,13 @@ class MainWindow(QMainWindow):
         b = self.show_ai("正在生成视频，请稍候…（等待计时中）")
         self._video_wait_bubble = b
         self._video_wait_text = "正在连接 AgnesAI 视频服务…"
-        self.worker = VideoWorker(prompt, self)
+        # 清除中断标志并显示停止按钮
+        self._abort_event.clear()
+        self._show_stop(True)
+        vcfg = _video_defaults()
+        self.worker = VideoWorker(prompt, self, abort_check=self.abort_check,
+                                  seconds=int(vcfg.get("seconds", 5) or 5),
+                                  allow_local_fallback=not bool(vcfg.get("base_url")))
         self.worker.progress.connect(self.on_video_progress)
         self.worker.done.connect(self.on_video_done)
         self.worker.error.connect(self.on_video_error)
@@ -3761,7 +4621,9 @@ class MainWindow(QMainWindow):
         b = self.show_ai("正在调度本地 ComfyUI…（等待计时中）")
         self._video_wait_bubble = b
         self._video_wait_text = "正在定位 ComfyUI…"
-        self.worker = LocalVideoWorker(prompt, 5, self)
+        self._abort_event.clear()
+        self._show_stop(True)
+        self.worker = LocalVideoWorker(prompt, 5, self, abort_check=self.abort_check)
         self.worker.progress.connect(self.on_video_progress)
         self.worker.done.connect(self.on_video_done)
         self.worker.error.connect(self.on_video_error)
@@ -3788,6 +4650,8 @@ class MainWindow(QMainWindow):
         if getattr(self, "_video_wait_timer", None):
             self._video_wait_timer.stop()
         self._video_wait_bubble = None
+        self._abort_event.set()
+        self._show_stop(False)
         self.set_status("视频生成完成")
         b = self.show_ai(msg)
         b.add_video_card(path)
@@ -3802,6 +4666,13 @@ class MainWindow(QMainWindow):
         if getattr(self, "_video_wait_timer", None):
             self._video_wait_timer.stop()
         self._video_wait_bubble = None
+        self._abort_event.set()
+        self._show_stop(False)
+        if msg == "已停止" or self.abort_check():
+            self.set_status("已停止")
+            self.show_ai("视频生成已停止")
+            self.busy = False
+            return
         self.set_status("视频生成失败")
         self.show_ai(f"视频生成失败：{msg}")
         self.busy = False
@@ -4001,6 +4872,10 @@ class MainWindow(QMainWindow):
         history = self.messages[-self.config.get("max_history", DEFAULT_CONFIG.get("max_history", 20)):]
         msgs = [{"role": "system", "content": self.config.get("system_prompt", DEFAULT_CONFIG["system_prompt"])}] + history
         tools = get_enabled_tools(getattr(self, "dept_state", None))
+        # 新一轮生成：清除中断标志，显示停止按钮
+        self._abort_event.clear()
+        self._stop_tip_shown = False
+        self._show_stop(True)
         self.worker = ChatWorker(self.clients, msgs, tools=tools, parent=self)
         self.worker.token.connect(self.on_token)
         self.worker.tool_used.connect(self.on_tool_used)
@@ -4098,7 +4973,15 @@ class MainWindow(QMainWindow):
 
     def on_chat_finished(self, full):
         self.streaming_active = False
-        self.set_status("就绪")
+        self._abort_event.set()
+        self._show_stop(False)
+        aborted = bool(getattr(getattr(self, "worker", None), "aborted", False))
+        if aborted and full and getattr(self, "last_ai_bubble", None) is not None \
+                and not getattr(self, "_stop_tip_shown", False):
+            # 停止时保留已输出文本，仅追加标记
+            self.last_ai_bubble.append_text("\n\n（已停止）")
+            self._stop_tip_shown = True
+        self.set_status("已停止" if aborted else "就绪")
         if full:
             msg = {"role": "assistant", "content": full}
             # 把本轮生成的媒体（图片/视频/语音）按顺序挂到该条回复上
@@ -4110,7 +4993,7 @@ class MainWindow(QMainWindow):
             if self.last_ai_bubble is not None:
                 self.last_ai_bubble.add_regen_btn(self.regen_last_answer)
         else:
-            self.show_ai("（已完成工具调用）")
+            self.show_ai("（已停止）" if aborted else "（已完成工具调用）")
         self.save_current_session()
         self.load_history_list()
         # 语音条回复
@@ -4130,6 +5013,12 @@ class MainWindow(QMainWindow):
 
     def on_chat_error(self, msg):
         self.streaming_active = False
+        self._abort_event.set()
+        self._show_stop(False)
+        if msg == "已停止" or self.abort_check():
+            self.set_status("已停止")
+            self.busy = False
+            return
         self.set_status("出错")
         self.show_ai(f"发生错误：{msg}")
         self.busy = False
@@ -4140,8 +5029,10 @@ class MainWindow(QMainWindow):
             self.config = dlg.config
             save_config(self.config)
             self.mode = self.config.get("mode", "cloud")
-            self.clients = build_clients(self.config, self.mode)
+            self.think_enabled = bool(self.config.get("think_enabled", self.think_enabled))
+            self.clients = build_clients(self.config, self.mode, abort_check=self.abort_check)
             self._update_mode_btn()
+            self._update_think_btn()
             self.set_status("设置已保存")
             QMessageBox.information(self, "设置", "设置已保存并生效。备用 Provider 会在主 API 不可用时自动接管。")
 

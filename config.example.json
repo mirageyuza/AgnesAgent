@@ -83,5 +83,17 @@
   "dept_disabled": {
     "读取文件部": true
   },
-  "huggingface_token": ""
+  "huggingface_token": "",
+  "think_enabled": false,
+  "video": {
+    "base_url": "",
+    "api_key": "",
+    "model": "agnes-video-2.5",
+    "create_path": "/videos/generations",
+    "query_path": "/videos/generations/{task_id}",
+    "size": "1280x720",
+    "seconds": 5,
+    "poll_interval": 5,
+    "timeout": 600
+  }
 }
