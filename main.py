@@ -229,6 +229,11 @@ DEFAULT_CONFIG = {
     "video": {
         "base_url": "",
         "api_key": "",
+        # 鉴权方式可配置：适配不同厂商（Authorization: Bearer / X-Api-Key / api-key 等）
+        "auth_header": "Authorization",
+        "auth_prefix": "Bearer ",
+        # 额外的固定请求头（如厂商要求 appid / tenant 等），形如 {"X-App-Id": "xxx"}
+        "headers": {},
         "model": "agnes-video-2.5",
         "create_path": "/videos/generations",
         "query_path": "/videos/generations/{task_id}",
@@ -1237,6 +1242,39 @@ def _video_defaults():
     return out
 
 
+def _video_headers(vcfg):
+    """构造视频接口请求头，适配不同厂商鉴权方式。
+
+    - auth_header / auth_prefix 可配置（Authorization: Bearer、X-Api-Key、api-key 等）
+    - headers 可追加任意固定请求头
+    - video.api_key 留空时自动复用当前云端 Provider 的 key（多数厂商同账号通用）
+    """
+    headers = {"Content-Type": "application/json"}
+    extra = vcfg.get("headers")
+    if isinstance(extra, dict):
+        for hk, hv in extra.items():
+            if isinstance(hk, str) and hv is not None:
+                headers[hk] = str(hv)
+    key = (vcfg.get("api_key") or "").strip()
+    if not key:
+        try:
+            for pid, p in (load_config().get("providers") or {}).items():
+                if pid == "ollama" or not isinstance(p, dict) or not p.get("enabled"):
+                    continue
+                k = (p.get("api_key") or "").strip()
+                if k:
+                    key = k
+                    break
+        except Exception:
+            key = ""
+    if key:
+        hname = (vcfg.get("auth_header") or "Authorization").strip() or "Authorization"
+        prefix = vcfg.get("auth_prefix")
+        prefix = "Bearer " if prefix is None else str(prefix)
+        headers[hname] = f"{prefix}{key}".strip()
+    return headers
+
+
 def _video_deep_get(data, path):
     """按 a.b.c 路径安全取值，取不到返回 None"""
     cur = data
@@ -1322,9 +1360,7 @@ def _generate_video_api(prompt, seconds=5, abort_check=None):
         os.makedirs(VIDEO_DIR, exist_ok=True)
         base = base_url.rstrip("/")
         key = (vcfg.get("api_key") or "").strip()
-        headers = {"Content-Type": "application/json"}
-        if key:
-            headers["Authorization"] = f"Bearer {key}"
+        headers = _video_headers(vcfg)
         try:
             secs = int(float(vcfg.get("seconds") or seconds or 5))
         except Exception:
@@ -1664,10 +1700,11 @@ class ProviderClient:
         payload = {"model": self.cfg["chat_model"], "messages": messages,
                    "stream": True, "temperature": float(self.cfg.get("temperature", 0.3))}
         # 思考开关：chat_template_kwargs.enable_thinking 由「思考」按钮统一控制（默认关闭，保持原行为）。
-        # agnes 云端与本地 llama-server（ollama provider，Qwen3.6）走同一逻辑；
-        # 服务端不识别该参数时会忽略，无副作用。
+        # 开启时对所有 OpenAI 兼容通道携带该参数；服务端不识别并在 400/422 校验失败时自动去掉重试一次。
         _think = bool(self.cfg.get("think_enabled", False))
-        if self.pid in ("agnes", "ollama"):
+        # agnes / ollama 始终显式下发（关闭时也显式为 False，保持原有默认行为）；
+        # 其它 OpenAI 兼容 Provider 仅在开启思考时下发，避免给严格校验的服务端增加未知字段。
+        if self.type == "openai" and (_think or self.pid in ("agnes", "ollama")):
             payload["chat_template_kwargs"] = {"enable_thinking": _think}
         if tools and self.type == "openai":
             payload["tools"] = tools
@@ -1676,6 +1713,14 @@ class ProviderClient:
                    "Content-Type": "application/json"}
         try:
             resp = requests.post(url, json=payload, headers=headers, stream=True, timeout=120)
+            # 思考参数兼容性降级：部分服务端严格校验未知字段（400/422），去掉该参数重试一次
+            if resp.status_code in (400, 422) and "chat_template_kwargs" in payload:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                payload.pop("chat_template_kwargs", None)
+                resp = requests.post(url, json=payload, headers=headers, stream=True, timeout=120)
         except requests.RequestException as e:
             raise APIError(f"网络错误: {e}")
         if resp.status_code != 200:
@@ -3372,6 +3417,12 @@ class SettingsDialog(QDialog):
         self.v_create = QLineEdit(str(vcfg.get("create_path") or vdef.get("create_path", "")))
         self.v_query = QLineEdit(str(vcfg.get("query_path") or vdef.get("query_path", "")))
         self.v_query.setToolTip("轮询地址，{task_id} 会被替换为任务号")
+        # 鉴权方式：适配不同厂商（Authorization: Bearer / X-Api-Key / api-key 等）
+        self.v_auth_header = QLineEdit(str(vcfg.get("auth_header") or vdef.get("auth_header", "Authorization")))
+        self.v_auth_header.setPlaceholderText("默认 Authorization，可改为 X-Api-Key / api-key 等")
+        self.v_auth_prefix = QLineEdit(str(vcfg.get("auth_prefix") if vcfg.get("auth_prefix") is not None
+                                              else vdef.get("auth_prefix", "Bearer ")))
+        self.v_auth_prefix.setPlaceholderText("默认 “Bearer ”，不需要前缀可留空")
         self.v_size = QLineEdit(str(vcfg.get("size") or vdef.get("size", "1280x720")))
         self.v_size.setPlaceholderText("如 1280x720")
         self.v_seconds = QSpinBox()
@@ -3387,6 +3438,8 @@ class SettingsDialog(QDialog):
         vform.addRow("视频模型：", self.v_model)
         vform.addRow("创建任务路径：", self.v_create)
         vform.addRow("查询任务路径：", self.v_query)
+        vform.addRow("鉴权头名：", self.v_auth_header)
+        vform.addRow("鉴权前缀：", self.v_auth_prefix)
         vform.addRow("分辨率：", self.v_size)
         vform.addRow("时长：", self.v_seconds)
         vform.addRow("超时：", self.v_timeout)
@@ -3465,6 +3518,9 @@ class SettingsDialog(QDialog):
         self.config["video"] = {
             "base_url": self.v_base.text().strip(),
             "api_key": self.v_key.text().strip(),
+            "auth_header": self.v_auth_header.text().strip() or "Authorization",
+            "auth_prefix": self.v_auth_prefix.text(),
+            "headers": dict((self.config.get("video") or {}).get("headers") or {}),
             "model": self.v_model.text().strip() or vdef.get("model", ""),
             "create_path": self.v_create.text().strip() or vdef.get("create_path", ""),
             "query_path": self.v_query.text().strip() or vdef.get("query_path", ""),

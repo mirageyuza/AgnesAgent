@@ -88,6 +88,9 @@
   "video": {
     "base_url": "",
     "api_key": "",
+    "auth_header": "Authorization",
+    "auth_prefix": "Bearer ",
+    "headers": {},
     "model": "agnes-video-2.5",
     "create_path": "/videos/generations",
     "query_path": "/videos/generations/{task_id}",
