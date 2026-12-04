@@ -11,9 +11,7 @@ AgnesAgent 是一款基于 **PySide6 (Qt for Python)** 构建的 Windows 桌面 
 - **多 Provider 自动兜底**：主 API 不可用时自动切换备用通道（智谱 / 百度 / Ollama 本地 / g4f 零 Key 通道 / freellmapi 网关）
 - **本地模型直连**：内置 llama.cpp 推理引擎，加载 GGUF 权重即可完全离线对话，不依赖外部 Ollama 服务
 - **多模态**：图像理解（mmproj 视觉投影）、图像生成、文档图片 OCR
-- **视频生成（已接线，需自填服务）**：文生视频入口保留三级链路（通用 OpenAI 兼容视频 API → AgnesAI 视频 API → HuggingFace 免费推理 / 本地 ComfyUI + Wan2.1）。云端通道通过 `config.json` 的 `video` 段配置 `base_url` 即启用，鉴权头名与前缀均可自定义，可直接对接 MiniMax H3 等厂商；`base_url` 留空则回落内置链路
-- **停止生成 / 思考开关**：生成中随时点「⏹ 停止」中断流式输出与工具调用链；「🧠 思考」按钮控制模型是否带 `enable_thinking` 思考过程，服务端严格校验该字段时自动去参重试
-- **无限画布**：独立画布窗口支持滚轮缩放、中键或空格拖拽平移、双击新建文本卡片、拖入图片、Delete 删除、右键菜单、布局保存/加载与导出 PNG
+- **视频生成（预留接口）**：文生视频入口已预留三级链路（AgnesAI 视频 API → HuggingFace 免费推理 → 本地 ComfyUI + Wan2.1），默认未启用——本地显存/内存不足以运行本地视频模型，可直接接入 MiniMax H3 等云端视频模型，接口留有足够扩展余地
 - **联网搜索卡片化**：网页搜索结果与图片缩略图直接渲染在聊天区，不再是纯文本
 - **语音条**：TTS 生成后内嵌聊天气泡语音条，点击即播
 - **离线语音能力**：SenseVoice 语音识别（ASR）+ VITS 中文语音合成（TTS），断网可用
@@ -64,9 +62,13 @@ pyinstaller AgnesAgent.spec
 
 ## 本地模型
 
-### 为什么保留 dl/ 本地模型库
+### 为什么要保留 dl/ 本地模型库
 
-内置 `dl/` 本地模型库的目的是让应用可以脱离外部服务运行：本地权重加载后即可离线对话，数据不出本机；在线通道受限、限流或不可用时，本地模式仍可继续使用。这也是 AgnesAgent 与纯在线 AI 产品的主要区别。
+无论国内还是国外，AI 本质上都是被主权政府与资本双重控制的实体。很多人沾沾自喜地以为"付了钱东西就是你的"，实际上每一家科技公司的算力与商业地位，都建立在所在主权政府的政策支持之上。在线模型算力固然好，但科技永远是一个巨大的泡沫——你训练进去的素材，会成为别人的创意素材；你为模型贡献的数据，不会被归还；这不是预言，而是已经在发生的事实。
+
+在线 AI 还会因各种原因被限制：地域、合规、内容审查、成本、封号。对普通用户来说这未必是坏事，但对设计者、创作者个人而言，影响非常巨大——你的创作工具、你的数据主权、你的交付能力，都不该被单点控制。
+
+因此本项目坚持内置 `dl/` 本地模型库：本地权重属于你自己，断网可用、数据不出本机、创意不被采集、服务不被任何单一实体卡住。这也是 AgnesAgent 与纯在线 AI 产品最根本的区别。
 
 ### 默认接入模型
 
@@ -121,53 +123,10 @@ pyinstaller AgnesAgent.spec
 
 > 说明：文档解析依赖 `pypdf` / `python-docx` / `openpyxl` / `PyMuPDF`，已在 `requirements.txt` 与致谢中列出；不需要该功能时保持关闭即可，不影响其他能力。
 
-### 视频接口配置（`video` 段）
-
-`config.json` 的 `video` 段用于对接任意「提交任务 → 轮询状态 → 下载结果」形态的视频生成服务（OpenAI 兼容风格），也可在「设置 → 视频接口」面板可视化填写。
-
-| 字段 | 说明 | 默认值 |
-|------|------|--------|
-| `base_url` | 视频服务根地址，如 `https://api.example.com/v1`；留空则走内置 AgnesAI 链路 | 空 |
-| `api_key` | 视频服务密钥；留空时自动复用当前云端 Provider 的 key | 空 |
-| `auth_header` | 鉴权头名，适配 `X-Api-Key` / `api-key` / `token` 等不同厂商写法 | `Authorization` |
-| `auth_prefix` | 密钥前缀，如 `Bearer `；不需要前缀填空字符串 | `Bearer ` |
-| `headers` | 额外固定请求头（如 `{"X-App-Id": "xxx"}`） | `{}` |
-| `model` | 视频模型名 | `agnes-video-2.5` |
-| `create_path` | 创建任务的路径 | `/videos/generations` |
-| `query_path` | 查询任务的路径，`{task_id}` 会被替换 | `/videos/generations/{task_id}` |
-| `size` / `seconds` | 分辨率 / 时长 | `1280x720` / `5` |
-| `poll_interval` / `timeout` | 轮询间隔 / 总超时（秒） | `5` / `600` |
-
-```json
-{
-  "video": {
-    "base_url": "https://api.example.com/v1",
-    "api_key": "sk-xxx",
-    "auth_header": "Authorization",
-    "auth_prefix": "Bearer ",
-    "headers": {},
-    "model": "your-video-model",
-    "create_path": "/videos/generations",
-    "query_path": "/videos/generations/{task_id}",
-    "size": "1280x720",
-    "seconds": 5,
-    "poll_interval": 5,
-    "timeout": 600
-  }
-}
-```
-
-任务号会依次尝试从 `task_id` / `id` / `data.task_id` / `data.id` / `task.id` / `result.task_id` 提取，结果地址支持 `url` / `video_url` / `data.url` 等常见字段；生成过程中点「⏹ 停止」可随时中断提交、轮询与下载。
-
-### 停止生成与思考开关
-
-- **停止**：生成中发送按钮右侧出现「⏹ 停止」，点击即刻关闭底层流式连接、终止工具调用链，已输出内容保留并在末尾标注「（已停止）」。
-- **思考**：输入区「🧠 思考」按钮切换 `think_enabled`（写入 `config.json` 即时生效）。开启后对所有 OpenAI 兼容通道下发 `chat_template_kwargs.enable_thinking`；若服务端严格校验未知字段返回 400/422，会自动去掉该参数重试一次，不打断对话。`agnes` / 本地 `ollama` 通道始终显式下发该字段（关闭时为 `false`），保持原有默认行为。
-
 ## 如何改造成你自己的项目
 
 - **换模型**：替换 `dl/` 下的 GGUF 权重即可，无需改代码；或把 Provider 指向任意 OpenAI 兼容接口
-- **接入视频生成（以 MiniMax H3 为例）**：无需改代码——在 `config.json` 的 `video` 段填入 MiniMax H3 的 `base_url` / `api_key` / `model`，并按厂商文档调整 `create_path` / `query_path` 与鉴权头（见「视频接口配置」）。本地内存不足时只保留云端链路即可，本地 ComfyUI 兜底仅在云端全部失败时才触发
+- **接入视频生成（以 MiniMax H3 为例）**：视频入口 `generate_video_blocking` 已预留三级链路，在对应层级填入 MiniMax H3 的 API 地址与 Key 即可启用；本地内存不足时可只保留云端链路（如 `_generate_video_api` 指向 MiniMax H3），关闭本地 ComfyUI 兜底
 - **换 UI 主题**：基于 QFluentWidgets 的样式表集中管理，修改配色与圆角参数即可
 - **加功能**：主入口在 `main.py`，聊天流、工具调用、语音管线均为独立模块结构，按需扩展
 - **分发**：修改 `AgnesAgent.spec` 中的名称与图标后重新打包
@@ -175,12 +134,12 @@ pyinstaller AgnesAgent.spec
 ## 后续方向（Roadmap）
 
 - [ ] 插件系统：支持第三方工具链动态挂载
-- [ ] 视频生成默认通道：内置一家开箱可用的云端视频服务（当前已支持自填任意 OpenAI 兼容视频接口，无需改代码）
-- [ ] 无限画布增强：卡片连线、多选框选、画布内容导出为图片/PDF
+- [ ] 视频生成默认通道：接入 MiniMax H3 等云端视频模型（接口已预留，本地内存不足时默认走云端）
 - [ ] 更多本地模型模板：一键下载与管理多套权重
 - [ ] 多模态本地化：完整离线图像理解链路
 - [ ] 移动端 / Web 远程访问
 - [ ] 会话云同步与多设备迁移
+- [ ] 适合大学生创业/需要借壳生蛋套现跑路的黑心老板
 
 ## 开源声明：本项目基于以下开源项目构建
 
